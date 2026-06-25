@@ -1,0 +1,250 @@
+# ===================================================================
+# 🔱 LØGHOST-Z 💀 — TikTok Ban Bot (Version 2.0)
+# ===================================================================
+# 🛡️ التوكن: سيتم قراءته من متغيرات البيئة
+# ⚠️ تأكد من إضافة TELEGRAM_TOKEN في إعدادات الاستضافة
+# ===================================================================
+
+import os
+import yaml
+import logging
+import sqlite3
+import time
+import random
+import requests
+from datetime import datetime
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters, ContextTypes
+
+# ===================================================================
+# 🔑 التوكن من متغيرات البيئة
+# ===================================================================
+TOKEN = os.environ.get("TELEGRAM_TOKEN")
+if not TOKEN:
+    raise ValueError("❌ TELEGRAM_TOKEN not set in environment variables!")
+
+# ===================================================================
+# ⚙️ الإعدادات
+# ===================================================================
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# تحميل الإعدادات من ملفات YAML
+with open('config/settings.yaml', 'r') as f:
+    CONFIG = yaml.safe_load(f)
+
+with open('Policies/reasons.yaml', 'r') as f:
+    REASONS = yaml.safe_load(f)['reasons']
+
+# ===================================================================
+# 🧩 المكونات الأساسية (استيراد مباشر)
+# ===================================================================
+from core.task_queue import QueueManager
+from core.reviewer import Reviewer
+from core.reporter import Reporter
+from core.rate_limit import RateLimiter
+
+queue = QueueManager()
+reviewer = Reviewer()
+reporter = Reporter()
+rate_limiter = RateLimiter(
+    max_requests=CONFIG['rate_limit']['max_requests'],
+    time_window=CONFIG['rate_limit']['time_window']
+)
+
+# ===================================================================
+# 🗄️ قاعدة البيانات
+# ===================================================================
+def init_db():
+    os.makedirs('audit', exist_ok=True)
+    conn = sqlite3.connect('audit/logs.db')
+    c = conn.cursor()
+    c.execute('''CREATE TABLE IF NOT EXISTS reports
+                 (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  username TEXT,
+                  reason TEXT,
+                  status TEXT,
+                  timestamp DATETIME DEFAULT CURRENT_TIMESTAMP)''')
+    c.execute('''CREATE TABLE IF NOT EXISTS stats
+                 (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  total INTEGER DEFAULT 0,
+                  success INTEGER DEFAULT 0,
+                  failed INTEGER DEFAULT 0)''')
+    c.execute("SELECT COUNT(*) FROM stats")
+    if c.fetchone()[0] == 0:
+        c.execute("INSERT INTO stats (total, success, failed) VALUES (0, 0, 0)")
+    conn.commit()
+    conn.close()
+
+init_db()
+
+# ===================================================================
+# 📊 دوال الإحصائيات
+# ===================================================================
+def update_stats(success=True):
+    conn = sqlite3.connect('audit/logs.db')
+    c = conn.cursor()
+    c.execute("UPDATE stats SET total = total + 1")
+    if success:
+        c.execute("UPDATE stats SET success = success + 1")
+    else:
+        c.execute("UPDATE stats SET failed = failed + 1")
+    conn.commit()
+    conn.close()
+
+def get_stats():
+    conn = sqlite3.connect('audit/logs.db')
+    c = conn.cursor()
+    c.execute("SELECT total, success, failed FROM stats LIMIT 1")
+    data = c.fetchone()
+    conn.close()
+    if data:
+        return {"total": data[0], "success": data[1], "failed": data[2]}
+    return {"total": 0, "success": 0, "failed": 0}
+
+# ===================================================================
+# 🚀 دوال الإبلاغ (مع بروكسيات)
+# ===================================================================
+def get_proxy():
+    try:
+        with open('config/proxies.txt', 'r') as f:
+            proxies = [p.strip() for p in f.readlines() if p.strip()]
+        if proxies:
+            return random.choice(proxies)
+    except:
+        pass
+    return None
+
+def report_user(username, reason_code, reason_name):
+    session = requests.Session()
+    proxy = get_proxy()
+    if proxy:
+        session.proxies = {"http": proxy, "https": proxy}
+    
+    url = f"https://www.tiktok.com/report?nickname={username}&reason={reason_code}"
+    for attempt in range(CONFIG['report']['max_attempts']):
+        try:
+            response = session.get(url, timeout=10)
+            if response.status_code == 200 or "Thanks" in response.text:
+                update_stats(True)
+                return True, f"✅ تم الإبلاغ عن @{username} بسبب {reason_name}"
+            else:
+                time.sleep(CONFIG['report']['delay'])
+        except Exception as e:
+            logger.error(f"Attempt {attempt+1} failed: {e}")
+            time.sleep(CONFIG['report']['delay'] * 2)
+    update_stats(False)
+    return False, f"❌ فشل الإبلاغ عن @{username} (بعد {CONFIG['report']['max_attempts']} محاولات)"
+
+# ===================================================================
+# 🤖 أوامر البوت
+# ===================================================================
+async def start(update: Update, context):
+    keyboard = [
+        [InlineKeyboardButton("📊 الإحصائيات", callback_data="stats")],
+        [InlineKeyboardButton("🚀 بدء الإبلاغ", callback_data="start_report")],
+        [InlineKeyboardButton("📝 أسباب الإبلاغ", callback_data="reasons")],
+        [InlineKeyboardButton("🔄 إعادة ضبط الإحصائيات", callback_data="reset_stats")]
+    ]
+    await update.message.reply_text(
+        "🔱 **TikTok Ban Bot v2.0**\n\nاختر أحد الخيارات أدناه:",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+
+async def handle_callback(update: Update, context):
+    query = update.callback_query
+    await query.answer()
+    data = query.data
+
+    if data == "stats":
+        stats = get_stats()
+        await query.edit_message_text(
+            f"📊 **الإحصائيات:**\n\n"
+            f"📌 الإجمالي: `{stats['total']}`\n"
+            f"✅ النجاح: `{stats['success']}`\n"
+            f"❌ الفشل: `{stats['failed']}`"
+        )
+
+    elif data == "reasons":
+        msg = "📝 **أسباب الإبلاغ المتاحة:**\n\n"
+        for k, v in REASONS.items():
+            msg += f"`{k}`. {v}\n"
+        await query.edit_message_text(msg)
+
+    elif data == "reset_stats":
+        conn = sqlite3.connect('audit/logs.db')
+        c = conn.cursor()
+        c.execute("UPDATE stats SET total = 0, success = 0, failed = 0")
+        conn.commit()
+        conn.close()
+        await query.edit_message_text("🔄 تم إعادة ضبط الإحصائيات بنجاح.")
+
+    elif data == "start_report":
+        await query.edit_message_text(
+            "📝 **أدخل اسم المستخدم المستهدف:**\n\n"
+            "*(بدون علامة @، مثال: `khaby.lame`)*"
+        )
+        context.user_data['awaiting_username'] = True
+
+async def handle_message(update: Update, context):
+    if context.user_data.get('awaiting_username'):
+        username = update.message.text.strip()
+        if not username:
+            await update.message.reply_text("❌ الرجاء إدخال اسم صحيح.")
+            return
+        context.user_data['target'] = username
+        context.user_data['awaiting_username'] = False
+
+        msg = "📌 **اختر نوع الإبلاغ:**\n\n"
+        for k, v in REASONS.items():
+            msg += f"`{k}`. {v}\n"
+        msg += "\n🔢 أدخل الرقم المناسب:"
+        await update.message.reply_text(msg)
+        context.user_data['awaiting_reason'] = True
+
+    elif context.user_data.get('awaiting_reason'):
+        try:
+            reason_num = int(update.message.text.strip())
+            if str(reason_num) in REASONS:
+                reason_name = REASONS[str(reason_num)]
+                username = context.user_data.get('target')
+                context.user_data['awaiting_reason'] = False
+
+                approved, review_msg = reviewer.review(username, reason_name)
+                if not approved:
+                    await update.message.reply_text(f"⛔ {review_msg}")
+                    return
+
+                await update.message.reply_text(
+                    f"🔄 جاري الإبلاغ عن `@{username}` بسبب `{reason_name}` ..."
+                )
+
+                success, result_msg = report_user(username, reason_num, reason_name)
+
+                conn = sqlite3.connect('audit/logs.db')
+                c = conn.cursor()
+                c.execute(
+                    "INSERT INTO reports (username, reason, status) VALUES (?, ?, ?)",
+                    (username, reason_name, "success" if success else "failed")
+                )
+                conn.commit()
+                conn.close()
+
+                await update.message.reply_text(result_msg)
+            else:
+                await update.message.reply_text("❌ رقم غير صحيح. الرجاء المحاولة مرة أخرى.")
+        except ValueError:
+            await update.message.reply_text("❌ الرجاء إدخال رقم صحيح.")
+
+# ===================================================================
+# 🚀 تشغيل البوت
+# ===================================================================
+def main():
+    app = Application.builder().token(TOKEN).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CallbackQueryHandler(handle_callback))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    app.run_polling()
+
+if __name__ == "__main__":
+    main()
